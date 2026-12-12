@@ -10,6 +10,7 @@
 #include <QDBusObjectPath>
 #include <QDBusPendingCallWatcher>
 #include <QDBusPendingReply>
+#include <QDBusServiceWatcher>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -26,6 +27,7 @@ const char MceSignalPath[] = "/com/nokia/mce/signal";
 const char MceSignalInterface[] = "com.nokia.mce.signal";
 const char MceLowPowerModeKey[] = "/system/osso/dsm/display/use_low_power_mode";
 const char MceAlsEnabledKey[] = "/system/osso/dsm/display/als_enabled";
+const char MceChargerTypeNone[] = "none";
 
 QString facePath()
 {
@@ -56,19 +58,24 @@ const Display::Feature Display::AodOffload{&Display::m_aodOffloadEnabled, Settin
                                            Capability::AodOffload, &Backend::setAodOffloadEnabled,
                                            &Display::aodOffloadEnabledChanged};
 
-Display::Display(Backend *backend, SettingsStore *settings, PowerOff powerOff, QObject *parent)
+Display::Display(Backend *backend, SettingsStore *settings, PowerOff powerOff, CanPowerOff canPowerOff,
+                 QObject *parent)
     : QObject(parent)
     , m_backend(backend)
     , m_settings(settings)
     , m_powerOff(std::move(powerOff))
+    , m_canPowerOff(std::move(canPowerOff))
 {
     connect(m_backend, &Backend::capabilitiesChanged, this, &Display::capabilitiesChanged);
     connect(m_backend, &Backend::capabilitiesChanged, this, &Display::applyStoredSettings);
     connect(m_backend, &Backend::capabilitiesChanged, this, &Display::followDisplayStateIfNeeded);
     connect(m_backend, &Backend::aodOffloadActiveChanged, this, &Display::aodOffloadActiveChanged);
+    connect(m_backend, &Backend::timepiecePreparedChanged, this, &Display::timepiecePreparedChanged);
     connect(m_settings, &SettingsStore::valueChanged, this, [this](const QString &key) {
         if (key == QLatin1String(SettingsKey::Use12HourFormat))
             SynchronizeTime();
+        else if (key == QLatin1String(SettingsKey::AlwaysOnDisplay))
+            updateAmbient();
     });
     restoreFace();
     applyStoredSettings();
@@ -94,6 +101,33 @@ void Display::followDisplayStateIfNeeded()
                                           SLOT(onDisplayStatusChanged(QString)));
     bus.connect(MceService, MceSignalPath, MceSignalInterface, "config_change_ind", this,
                 SLOT(onMceConfigChanged(QString, QDBusVariant)));
+    bus.connect(MceService, MceSignalPath, MceSignalInterface, "charger_type_ind", this,
+                SLOT(onChargerTypeChanged(QString)));
+
+    // The session may start before mce, and mce may restart: read its state
+    // again whenever it appears on the bus.
+    auto *mceWatcher = new QDBusServiceWatcher(MceService, bus, QDBusServiceWatcher::WatchForRegistration, this);
+    connect(mceWatcher, &QDBusServiceWatcher::serviceRegistered, this, &Display::readMceState);
+    readMceState();
+}
+
+void Display::readMceState()
+{
+    QDBusConnection bus = QDBusConnection::systemBus();
+    // Asked first, so that mce answers it before the display state.
+    QDBusMessage chargerType = QDBusMessage::createMethodCall(MceService, MceRequestPath, MceRequestInterface,
+                                                              "get_charger_type");
+    auto *chargerWatcher = new QDBusPendingCallWatcher(bus.asyncCall(chargerType), this);
+    connect(chargerWatcher, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher *watcher) {
+        QDBusPendingReply<QString> reply = *watcher;
+        watcher->deleteLater();
+        if (reply.isValid()) {
+            onChargerTypeChanged(reply.value());
+        } else {
+            qWarning() << "mce get_charger_type failed:" << reply.error().message();
+            onChargerTypeChanged(MceChargerTypeNone);
+        }
+    });
 
     for (const char *key : {MceLowPowerModeKey, MceAlsEnabledKey}) {
         QDBusMessage get = QDBusMessage::createMethodCall(MceService, MceRequestPath, MceRequestInterface, "get_config");
@@ -125,10 +159,29 @@ void Display::onDisplayStatusChanged(const QString &state)
 
 void Display::onMceConfigChanged(const QString &key, const QDBusVariant &value)
 {
-    if (key == QLatin1String(MceLowPowerModeKey))
-        m_backend->setAmbientEnabled(value.variant().toBool());
-    else if (key == QLatin1String(MceAlsEnabledKey))
+    if (key == QLatin1String(MceLowPowerModeKey)) {
+        m_lowPowerMode = value.variant().toBool();
+        updateAmbient();
+    } else if (key == QLatin1String(MceAlsEnabledKey)) {
         m_backend->setAmbientLightSensorEnabled(value.variant().toBool());
+    }
+}
+
+void Display::onChargerTypeChanged(const QString &type)
+{
+    m_chargerConnected = type != QLatin1String(MceChargerTypeNone);
+    updateAmbient();
+}
+
+// The compositor draws the always-on display while mce's low power mode is
+// on. Nightstand mode turns that on as well while a charger is connected,
+// with its own face and whether or not the always-on display is enabled:
+// leave the screen to the compositor then.
+void Display::updateAmbient()
+{
+    const QVariant alwaysOnDisplay = m_settings->value(SettingsKey::AlwaysOnDisplay);
+    const bool alwaysOnDisplayEnabled = !alwaysOnDisplay.isValid() || alwaysOnDisplay.toBool();
+    m_backend->setAmbientEnabled(m_lowPowerMode && alwaysOnDisplayEnabled && !m_chargerConnected);
 }
 
 void Display::applyStoredSettings()
@@ -245,6 +298,11 @@ bool Display::aodOffloadActive() const
     return m_backend->aodOffloadActive();
 }
 
+bool Display::timepiecePrepared() const
+{
+    return m_backend->timepiecePrepared();
+}
+
 bool Display::ReleaseAodOffload()
 {
     return m_backend->releaseAodOffload();
@@ -294,8 +352,25 @@ bool Display::SynchronizeTime()
 
 bool Display::EnterTimepieceMode(bool powerOff)
 {
-    return supports(Capability::TimepieceMode) && m_backend->prepareTimepiece()
-        && (!powerOff || (m_backend->enterTimepiece() && m_powerOff()));
+    if (!supports(Capability::TimepieceMode))
+        return false;
+    // Once the second display owns the panel only powering off gives it
+    // back. Make sure logind will power off before touching it.
+    if (powerOff && !m_canPowerOff()) {
+        qWarning() << "Not entering timepiece mode, logind would not power the watch off";
+        return false;
+    }
+    if (!m_backend->prepareTimepiece())
+        return false;
+    if (!powerOff)
+        return true;
+    if (!m_backend->enterTimepiece())
+        return false;
+    if (m_powerOff())
+        return true;
+    qCritical() << "The second display is in timepiece mode but the watch did not power off."
+                << "Reboot the watch to use the display again.";
+    return false;
 }
 
 }

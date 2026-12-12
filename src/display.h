@@ -24,11 +24,14 @@ class Display : public QObject
     Q_PROPERTY(int DisplayColor READ displayColor WRITE setDisplayColor NOTIFY displayColorChanged)
     Q_PROPERTY(bool AodOffloadEnabled READ aodOffloadEnabled WRITE setAodOffloadEnabled NOTIFY aodOffloadEnabledChanged)
     Q_PROPERTY(bool AodOffloadActive READ aodOffloadActive NOTIFY aodOffloadActiveChanged)
+    Q_PROPERTY(bool TimepiecePrepared READ timepiecePrepared NOTIFY timepiecePreparedChanged)
 
 public:
     using PowerOff = std::function<bool()>;
+    using CanPowerOff = std::function<bool()>;
 
-    Display(Backend *backend, SettingsStore *settings, PowerOff powerOff, QObject *parent = nullptr);
+    Display(Backend *backend, SettingsStore *settings, PowerOff powerOff, CanPowerOff canPowerOff,
+            QObject *parent = nullptr);
 
     uint capabilities() const;
 
@@ -43,6 +46,7 @@ public:
     bool aodOffloadEnabled() const;
     void setAodOffloadEnabled(bool enabled);
     bool aodOffloadActive() const;
+    bool timepiecePrepared() const;
 
 public slots:
     bool SynchronizeTime();
@@ -59,10 +63,12 @@ signals:
     void displayColorChanged();
     void aodOffloadEnabledChanged();
     void aodOffloadActiveChanged();
+    void timepiecePreparedChanged();
 
 private slots:
     void onDisplayStatusChanged(const QString &state);
     void onMceConfigChanged(const QString &key, const QDBusVariant &value);
+    void onChargerTypeChanged(const QString &type);
 
 private:
     struct Feature;
@@ -77,18 +83,24 @@ private:
     bool applyBackground(Background background);
     void applyStoredSettings();
     void followDisplayStateIfNeeded();
+    void readMceState();
+    void updateAmbient();
     bool applyFace(const QVariantMap &description);
     void restoreFace();
 
     Backend *m_backend;
     SettingsStore *m_settings;
     PowerOff m_powerOff;
+    CanPowerOff m_canPowerOff;
     bool m_followingDisplayState = false;
     bool m_stepCounterEnabled = false;
     bool m_heartRateEnabled = false;
     bool m_motionEnabled = false;
     Background m_background = Background::Black;
     bool m_aodOffloadEnabled = false;
+    bool m_lowPowerMode = false;
+    // Until mce has told otherwise.
+    bool m_chargerConnected = true;
     QVariantMap m_face;
 };
 

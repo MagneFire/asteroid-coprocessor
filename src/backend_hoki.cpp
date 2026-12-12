@@ -5,9 +5,13 @@
 
 #include <QDBusConnection>
 #include <QDBusMessage>
+#include <QDBusPendingCallWatcher>
+#include <QDBusPendingReply>
 #include <QDebug>
 #include <QDir>
-#include <QThread>
+#include <QFile>
+#include <QFileInfo>
+#include <QStandardPaths>
 
 namespace SecondDisplay {
 
@@ -21,8 +25,32 @@ const QList<std::int16_t> AlsThresholdsLux{25, 50, 100, 200, 400, 500, 800, 1000
 const QList<std::int16_t> AlsBrightness{39, 70, 79, 101, 118, 130, 138, 151, 170, 180, 192, 209, 224};
 constexpr std::uint32_t TimepieceBrightMs = 5000;
 constexpr bool TimepieceTiltToBright = true;
-constexpr int BeginDisplayRetries = 20;
-constexpr int BeginDisplayRetryMs = 100;
+// mce reports the display as off about a second before the compositor has
+// put the panel into DOZE_SUSPEND, and only then does the HAL hand it over.
+// Ask often at first, then every second until giving up.
+constexpr int BeginDisplayFastRetryMs = 100;
+constexpr int BeginDisplayFastPhaseMs = 2000;
+constexpr int BeginDisplaySlowRetryMs = 1000;
+constexpr int BeginDisplayTimeoutMs = 15000;
+// How long the SoC is kept awake after the offload stops with the screen
+// off, so that the compositor takes the always-on display back first.
+constexpr int KeepaliveReleaseDelayMs = 2000;
+constexpr int FaceLoadAttempts = 3;
+
+const char MceService[] = "com.nokia.mce";
+const char MceRequestPath[] = "/com/nokia/mce/request";
+const char MceRequestInterface[] = "com.nokia.mce.request";
+// mce holds a keepalive for 75 s after req_cpu_keepalive_start, longer
+// than the daemon ever waits for the BG, so it is not renewed. mce also
+// ends it when the daemon leaves the bus.
+const char CpuKeepaliveSession[] = "asteroid-seconddisplayd-aod";
+
+// Lives as long as the runtime directory, that is until the next boot,
+// just like the time-only firmware on the BG.
+QString timepieceMarkerPath()
+{
+    return QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation) + "/asteroid-seconddisplay/timepiece";
+}
 
 }
 
@@ -32,33 +60,86 @@ HokiBackend::HokiBackend(const QString &faceDirectory, QObject *parent)
 {
     connect(&m_client, &SidekickClient::connected, this, &HokiBackend::onConnected);
     connect(&m_client, &SidekickClient::disconnected, this, &HokiBackend::onDisconnected);
+    m_beginRetry.setSingleShot(true);
+    connect(&m_beginRetry, &QTimer::timeout, this, &HokiBackend::beginDisplay);
+    m_keepaliveRelease.setSingleShot(true);
+    m_keepaliveRelease.setInterval(KeepaliveReleaseDelayMs);
+    connect(&m_keepaliveRelease, &QTimer::timeout, this, [this]() { setCpuKeepalive(false); });
+    // Lets the stored face, time format and AOD offload setting all arrive
+    // before the face is uploaded, once.
+    m_faceLoad.setSingleShot(true);
+    m_faceLoad.setInterval(0);
+    connect(&m_faceLoad, &QTimer::timeout, this, &HokiBackend::loadFaceIfNeeded);
+
+    // A previous daemon may have switched the BG to the time-only firmware.
+    // Nothing but a reboot brings the regular firmware back, so leave the BG
+    // alone until then.
+    QFile marker(timepieceMarkerPath());
+    if (marker.open(QIODevice::ReadOnly)) {
+        m_timepiece = marker.readAll().startsWith("entered") ? Timepiece::Entered : Timepiece::Prepared;
+        qInfo().noquote() << "The BG stays on the time-only firmware until the next boot, as recorded in"
+                          << marker.fileName();
+    }
+
     m_client.connectToService();
 }
 
+HokiBackend::~HokiBackend()
+{
+    // Do not leave the panel to the BG when the daemon stops, nobody would
+    // take it back. After timepiece mode the offload is already stopped.
+    stopOffload();
+}
+
+// Nothing is sent to the HAL until a feature needs the BG: AOD offload once
+// it is enabled, timepiece mode when it is requested. Until then the BG is
+// left exactly as the boot left it.
 void HokiBackend::onConnected()
 {
-    m_client.endDisplay(Sidekick::DisplayPowerState::Full);
-    m_capabilities = m_client.getCapabilities();
-    if (m_capabilities) {
-        qInfo().nospace() << "Sidekick capabilities 0x" << Qt::hex << m_capabilities->capabilities << Qt::dec << ", "
-                          << m_capabilities->displayWidth << "x" << m_capabilities->displayHeight << ", "
-                          << m_capabilities->bytesAvailable << " bytes available";
-    }
     emit capabilitiesChanged();
 }
 
 void HokiBackend::onDisconnected()
 {
+    // The BG keeps the time-only firmware until the next boot, so
+    // m_timepiece stays set.
     m_capabilities.reset();
-    m_timepiecePrepared = false;
     m_faceLoaded = false;
-    setOffloadActive(false);
+    m_faceLoadFailures = 0;
+    m_displayReclaimed = false;
+    m_faceLoad.stop();
+    m_beginRetry.stop();
+    setOffload(Offload::Idle);
     emit capabilitiesChanged();
+}
+
+bool HokiBackend::ensureCapabilities()
+{
+    if (m_capabilities)
+        return true;
+    m_capabilities = m_client.getCapabilities();
+    if (!m_capabilities)
+        return false;
+    qInfo().nospace() << "Sidekick capabilities 0x" << Qt::hex << m_capabilities->capabilities << Qt::dec << ", "
+                      << m_capabilities->displayWidth << "x" << m_capabilities->displayHeight << ", "
+                      << m_capabilities->bytesAvailable << " bytes available";
+    return true;
+}
+
+void HokiBackend::reclaimDisplay()
+{
+    // A previous daemon or HAL instance may have left the BG drawing on the
+    // panel. Take it back once per connection, before the BG is used again.
+    // The time-only firmware is not touched.
+    if (m_displayReclaimed || !m_client.isConnected() || m_timepiece != Timepiece::None)
+        return;
+    m_displayReclaimed = true;
+    m_client.endDisplay(Sidekick::DisplayPowerState::Full);
 }
 
 unsigned int HokiBackend::capabilities() const
 {
-    if (!m_capabilities)
+    if (!m_client.isConnected())
         return 0;
     unsigned int capabilities = Capability::TimeSync;
     if (QDir(m_faceDirectory).exists("digits.png"))
@@ -72,12 +153,18 @@ bool HokiBackend::synchronizeTime(TimeFormat format)
     m_format = format;
     if (formatChanged)
         reloadFace();
+    // Only the AOD offload and timepiece mode show the time on the BG.
+    // Both sync it before they hand the panel over, so there is nothing
+    // to do while the AOD offload is off. The time-only firmware is left
+    // alone.
+    if (!m_offloadEnabled || m_timepiece != Timepiece::None)
+        return true;
     return m_client.updateDisplayTime().ok();
 }
 
-std::optional<Face> HokiBackend::buildFace() const
+std::optional<Face> HokiBackend::buildFace()
 {
-    if (!m_capabilities)
+    if (!ensureCapabilities())
         return std::nullopt;
     const int displayWidth = static_cast<int>(m_capabilities->displayWidth);
     const auto description = m_face ? m_face : defaultFaceDescription(m_faceDirectory, displayWidth);
@@ -105,14 +192,13 @@ void HokiBackend::clearFace()
 
 void HokiBackend::reloadFace()
 {
-    if (!m_faceLoaded)
-        return;
-    const bool active = m_offloadActive;
-    if (active)
+    m_faceLoadFailures = 0;
+    if (m_faceLoaded) {
         stopOffload();
-    m_faceLoaded = false;
-    if (active)
-        startOffload();
+        m_faceLoaded = false;
+    }
+    if (m_offloadEnabled)
+        m_faceLoad.start();
 }
 
 Sidekick::ColorFormat HokiBackend::colorFormat() const
@@ -124,6 +210,8 @@ bool HokiBackend::ensureFaceLoaded()
 {
     if (m_faceLoaded)
         return true;
+    if (m_timepiece != Timepiece::None)
+        return false;
     const auto face = buildFace();
     if (!face)
         return false;
@@ -133,6 +221,26 @@ bool HokiBackend::ensureFaceLoaded()
         return false;
     m_faceLoaded = true;
     return true;
+}
+
+// Uploading the face takes a series of synchronous HAL calls. Do it while the
+// screen is on, when the AOD offload is enabled, the HAL (re)appears or the
+// face changes, so that turning the screen off only hands the panel over and
+// a wake-up never waits for an upload. With the screen off it is done at the
+// next display-on.
+void HokiBackend::loadFaceIfNeeded()
+{
+    if (m_faceLoaded || !m_offloadEnabled || !m_ambientEnabled || m_displayOff || m_timepiece != Timepiece::None
+        || !m_client.isConnected() || m_faceLoadFailures >= FaceLoadAttempts)
+        return;
+    if (ensureFaceLoaded()) {
+        m_faceLoadFailures = 0;
+        return;
+    }
+    if (++m_faceLoadFailures < FaceLoadAttempts)
+        qWarning() << "Unable to load the AOD face, trying again when the screen turns on";
+    else
+        qWarning() << "Unable to load the AOD face, the compositor keeps drawing the always-on display";
 }
 
 bool HokiBackend::applyBrightness()
@@ -162,74 +270,158 @@ void HokiBackend::setAmbientLightSensorEnabled(bool enabled)
 bool HokiBackend::setAodOffloadEnabled(bool enabled)
 {
     m_offloadEnabled = enabled;
-    if (enabled && m_displayOff)
-        startOffload();
-    else if (!enabled)
+    if (enabled)
+        prepareOffload();
+    else
         stopOffload();
     return true;
+}
+
+// Takes the panel back from an earlier BG session and uploads the face, but
+// only once the offload can be used: with the always-on display off the BG
+// is left alone.
+void HokiBackend::prepareOffload()
+{
+    if (!m_offloadEnabled || !m_ambientEnabled)
+        return;
+    reclaimDisplay();
+    m_faceLoadFailures = 0;
+    m_faceLoad.start();
+    startOffload();
 }
 
 void HokiBackend::setAmbientEnabled(bool enabled)
 {
     m_ambientEnabled = enabled;
-    if (enabled && m_displayOff)
-        startOffload();
-    else if (!enabled)
+    if (enabled)
+        prepareOffload();
+    else
         stopOffload();
 }
 
 void HokiBackend::displayStateChanged(const QString &state)
 {
     m_displayOff = state == QLatin1String("off");
-    if (m_displayOff)
+    if (m_displayOff) {
         startOffload();
-    else
+    } else {
+        m_released = false;
         stopOffload();
+        loadFaceIfNeeded();
+    }
 }
 
 bool HokiBackend::aodOffloadActive() const
 {
-    return m_offloadActive;
+    return m_offload != Offload::Idle;
 }
 
 bool HokiBackend::releaseAodOffload()
 {
+    // The compositor calls this right before it turns the panel on, which
+    // mce reports a moment later. Do not take the panel again before that.
+    if (m_displayOff)
+        m_released = true;
     stopOffload();
-    return !m_offloadActive;
+    return m_offload == Offload::Idle;
+}
+
+bool HokiBackend::offloadWanted() const
+{
+    return m_offloadEnabled && m_ambientEnabled && m_displayOff && !m_released && m_faceLoaded
+        && m_timepiece == Timepiece::None && m_client.isConnected();
 }
 
 void HokiBackend::startOffload()
 {
-    if (m_offloadActive || !m_offloadEnabled || !m_ambientEnabled || !m_capabilities || m_timepiecePrepared)
+    if (m_offload != Offload::Idle || !offloadWanted())
         return;
-    if (!m_face || !ensureFaceLoaded())
-        return;
+    // Report the offload as active while waiting for the BG, so that the
+    // compositor stops its ambient updates and releases the BG before it
+    // turns the panel on. This also holds a CPU keepalive, as nothing else
+    // keeps the SoC awake until the BG shows the time.
+    setOffload(Offload::Starting);
     m_client.updateDisplayTime();
-    for (int attempt = 0; attempt < BeginDisplayRetries; ++attempt) {
-        if (m_client.beginDisplay(Sidekick::DisplayPowerState::Full, attempt == BeginDisplayRetries - 1).ok()) {
-            setOffloadActive(true);
-            return;
-        }
-        QThread::msleep(BeginDisplayRetryMs);
+    m_beginStarted.start();
+    beginDisplay();
+}
+
+// mce reports the display as off before the compositor has put the panel
+// into DOZE_SUSPEND, and the HAL refuses to hand the panel over until then.
+// Retry from the event loop, so the daemon keeps answering in between.
+void HokiBackend::beginDisplay()
+{
+    if (m_offload != Offload::Starting)
+        return;
+    if (!offloadWanted()) {
+        stopOffload();
+        return;
     }
-    qWarning() << "The BG did not take the display over";
+    const qint64 elapsed = m_beginStarted.elapsed();
+    const int retryMs = elapsed < BeginDisplayFastPhaseMs ? BeginDisplayFastRetryMs : BeginDisplaySlowRetryMs;
+    const bool lastAttempt = elapsed + retryMs > BeginDisplayTimeoutMs;
+    if (m_client.beginDisplay(Sidekick::DisplayPowerState::Full, lastAttempt).ok()) {
+        setOffload(Offload::Active);
+    } else if (lastAttempt) {
+        qWarning() << "The BG did not take the display over within" << elapsed << "ms";
+        setOffload(Offload::Idle);
+    } else {
+        m_beginRetry.start(retryMs);
+    }
 }
 
 void HokiBackend::stopOffload()
 {
-    if (!m_offloadActive)
-        return;
-    m_client.endDisplay(Sidekick::DisplayPowerState::Full);
-    setOffloadActive(false);
+    m_beginRetry.stop();
+    if (m_offload == Offload::Active)
+        m_client.endDisplay(Sidekick::DisplayPowerState::Full);
+    setOffload(Offload::Idle);
 }
 
-void HokiBackend::setOffloadActive(bool active)
+void HokiBackend::setOffload(Offload state)
 {
-    if (m_offloadActive == active)
+    if (m_offload == state)
         return;
-    m_offloadActive = active;
-    qInfo() << "AOD offload" << (active ? "active" : "stopped");
-    emit aodOffloadActiveChanged();
+    const bool wasActive = aodOffloadActive();
+    m_offload = state;
+    if (state == Offload::Starting) {
+        // Nothing else keeps the SoC awake until the BG shows the time.
+        m_keepaliveRelease.stop();
+        setCpuKeepalive(true);
+    } else if (m_cpuKeepalive || (wasActive && m_displayOff)) {
+        // Every way out of Starting passes here. When the offload ends with
+        // the screen off, the compositor draws the always-on display again:
+        // keep the SoC awake until it has seen the change and armed its own
+        // alarm, then let it sleep.
+        setCpuKeepalive(true);
+        m_keepaliveRelease.start();
+    }
+    if (state == Offload::Active)
+        qInfo() << "AOD offload active";
+    else if (state == Offload::Idle)
+        qInfo() << "AOD offload stopped";
+    if (aodOffloadActive() != wasActive)
+        emit aodOffloadActiveChanged();
+}
+
+// Keeps mce from suspending the SoC while the daemon waits for the BG: the
+// compositor no longer draws the always-on display by then, and a suspend
+// in between would leave its last frame on the panel.
+void HokiBackend::setCpuKeepalive(bool keepalive)
+{
+    if (m_cpuKeepalive == keepalive)
+        return;
+    m_cpuKeepalive = keepalive;
+    const char *method = keepalive ? "req_cpu_keepalive_start" : "req_cpu_keepalive_stop";
+    QDBusMessage request = QDBusMessage::createMethodCall(MceService, MceRequestPath, MceRequestInterface, method);
+    request << QString::fromLatin1(CpuKeepaliveSession);
+    auto *watcher = new QDBusPendingCallWatcher(QDBusConnection::systemBus().asyncCall(request), this);
+    connect(watcher, &QDBusPendingCallWatcher::finished, this, [method](QDBusPendingCallWatcher *watcher) {
+        watcher->deleteLater();
+        const QDBusPendingReply<bool> reply = *watcher;
+        if (reply.isError())
+            qWarning() << "mce" << method << "failed:" << reply.error().message();
+    });
 }
 
 bool HokiBackend::uploadFace(const Face &face)
@@ -257,16 +449,42 @@ bool HokiBackend::configureTimepiece()
 
 bool HokiBackend::prepareTimepiece()
 {
+    if (m_timepiece != Timepiece::None) {
+        qInfo() << "The BG is already on the time-only firmware";
+        return true;
+    }
     const auto face = buildFace();
     if (!face)
         return false;
     stopOffload();
     m_faceLoaded = false;
+    // The time is not kept in sync while the AOD offload is off.
+    m_client.updateDisplayTime();
     if (!m_client.reset().ok() || !m_client.setColorFormat(colorFormat()).ok() || !uploadFace(*face)
         || !configureTimepiece() || !m_client.prepareTwm().ok())
         return false;
-    m_timepiecePrepared = true;
+    setTimepiece(Timepiece::Prepared);
     return true;
+}
+
+bool HokiBackend::timepiecePrepared() const
+{
+    return m_timepiece != Timepiece::None;
+}
+
+void HokiBackend::setTimepiece(Timepiece state)
+{
+    if (m_timepiece == state)
+        return;
+    const bool wasPrepared = timepiecePrepared();
+    m_timepiece = state;
+    QFile marker(timepieceMarkerPath());
+    QDir().mkpath(QFileInfo(marker).path());
+    if (!marker.open(QIODevice::WriteOnly | QIODevice::Truncate)
+        || marker.write(state == Timepiece::Entered ? "entered\n" : "prepared\n") < 0)
+        qWarning() << "Unable to record the timepiece state in" << marker.fileName() << ":" << marker.errorString();
+    if (timepiecePrepared() != wasPrepared)
+        emit timepiecePreparedChanged();
 }
 
 bool HokiBackend::blankDisplay() const
@@ -283,13 +501,17 @@ bool HokiBackend::blankDisplay() const
 
 bool HokiBackend::enterTimepiece()
 {
-    if (!m_timepiecePrepared)
+    if (m_timepiece == Timepiece::None)
         return false;
+    // Only powering off is left to do.
+    if (m_timepiece == Timepiece::Entered)
+        return true;
     blankDisplay();
     if (!m_client.enterTwm().ok()) {
         qWarning() << "enterTwm failed, the BG stays on the time-only firmware until the next boot";
         return false;
     }
+    setTimepiece(Timepiece::Entered);
     return true;
 }
 

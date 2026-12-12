@@ -15,6 +15,8 @@ namespace {
 
 constexpr int FirstRetryMs = 1000;
 constexpr int MaxRetryMs = 30000;
+// Fallback while the registration handler waits for the HAL.
+constexpr int MaxRetryWithHandlerMs = 300000;
 
 constexpr char HwBinderDevice[] = "/dev/hwbinder";
 
@@ -151,7 +153,9 @@ bool SidekickClient::connectToService()
     if (!m_manager) {
         m_manager = gbinder_servicemanager_new2(HwBinderDevice, "hidl", "hidl");
         if (!m_manager) {
-            qWarning() << "Unable to open" << HwBinderDevice;
+            if (m_retryDelayMs == 0)
+                qWarning() << "Unable to open" << HwBinderDevice << "yet, trying again";
+            scheduleRetry();
             return false;
         }
     }
@@ -165,6 +169,9 @@ bool SidekickClient::connectToService()
     if (!object) {
         if (m_retryDelayMs == 0)
             qInfo() << m_serviceName << "is not registered (status" << status << "), waiting for it";
+        // The registration handler reports the HAL once it appears. Still
+        // look again now and then, slowly, in case that notification is
+        // never delivered.
         scheduleRetry();
         return false;
     }
@@ -173,7 +180,8 @@ bool SidekickClient::connectToService()
 
 void SidekickClient::scheduleRetry()
 {
-    m_retryDelayMs = m_retryDelayMs ? qMin(m_retryDelayMs * 2, MaxRetryMs) : FirstRetryMs;
+    const int maxDelayMs = m_registrationHandler ? MaxRetryWithHandlerMs : MaxRetryMs;
+    m_retryDelayMs = m_retryDelayMs ? qMin(m_retryDelayMs * 2, maxDelayMs) : FirstRetryMs;
     m_retry.start(m_retryDelayMs);
 }
 
